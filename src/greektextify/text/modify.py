@@ -45,7 +45,11 @@ class WordModifier:
 
     @staticmethod
     def _fix_final(token: List[GreekGlyph]) -> List[GreekGlyph]:
-        """In place modification, fixes final sigma"""
+        """In place modification, fixes final sigma, including if hyphened multiword"""
+        for i in range(1, len(token)):
+            if token[i].ch == GreekAlphabet.HYPHEN_MINUS and token[i-1].ch == GreekAlphabet.LOWER_SIGMA:
+                token[i-1] = GreekDatabase.LOWER_FINAL_SIGMA[1]
+
         if token[-1].ch == GreekAlphabet.LOWER_SIGMA:
             token[-1] = GreekDatabase.LOWER_FINAL_SIGMA[1]
 
