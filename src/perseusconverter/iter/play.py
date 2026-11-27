@@ -42,17 +42,18 @@ from perseusconverter.iter.fileiter import IterNocr, NocrFileIter
 from perseusconverter.iter.fixiter import IterFix, FixFileIter
 from perseusconverter.iter.openiter import IterOpenGNT
 from perseusconverter.iter.rockiter import IterRSGNT
-from perseusconverter.util.books import BOOK_ABBR, NEW_ABBR
+from perseusconverter.util.books import BOOK_ABBR, NEW_ABBR, OLD_ABBR
 from perseusconverter.util.emitter import Emitter
 from perseusconverter.util.utils import BRef
 
 
 class Recorder:
-    def __init__(self, logger: Logger, filename: PosixPath, nouns: Set[str] = set(), subs: Dict[str, str] = dict()):
+    def __init__(self, logger: Logger, filename: PosixPath, nouns: Set[str] = set(), subs: Dict[str, str] = dict(), nums: Dict[Tuple[str, int], str] = dict()):
         self._log = logger
         self._file = filename
         self._nouns = nouns
         self._subs = subs
+        self._nums = nums
         self._tail = dict()
         self._last = BRef('n/a', -1, -1, -1)
 
@@ -80,11 +81,6 @@ class Recorder:
         return -1
 
     def _cmp(self, token1, token2) -> bool:
-        if token1 in self._subs:
-            token1 = self._subs[token1]
-        if token2 in self._subs:
-            token2 = self._subs[token2]
-
         return token1 == token2
 
     def rec(self, e: Tuple[List[BRef | Tuple[int, int, str]], ...], last_chapter: bool = False):
@@ -93,11 +89,36 @@ class Recorder:
         c = Collation()
         for idx, e_ in enumerate(e):
             s = str(idx)
-            if s != '0':
+            if s != '0':  # Removing references from all except [0] (BGT)
                 e_ = list(filter(lambda x: not isinstance(x, BRef), e_))
-            if s in self._tail:
+            if s == '0':  # Fixing with numeral modifier prime for [0] (BGT)
+                lb = None
+                pe = list()
+                for x in e_:
+                    if isinstance(x, BRef):
+                        lb = x
+                        pe.append(x)
+                    elif (lb.book, x[1]) in self._nums:
+                        ts: str = x[2]
+                        ts = ts[:-1] + chr(GreekMidway.MODIFIER_PRIME)
+                        pe.append((x[0], x[1], ts))
+                    else:
+                        pe.append(x)
+                e_ = pe
+            if s in self._tail:  # Adding tail to all
                 e_ = self._tail[s] + e_
-            c.add_witness({"id": str(idx), "tokens": [{"t": WordModifier.stringify(str(x[2]), False, op=lambda x: WordModifier.deaccent(WordModifier.lower(x))), "data": x} if not isinstance(x, BRef) else {"t": str(x).replace(' ', '_'), "data": x} for x in e_]})
+
+            tokens = list()
+            for x in e_:
+                if isinstance(x, BRef):
+                    tokens.append({"t": str(x).replace(' ', '_'), "data": x})
+                else:
+                    w = WordModifier.stringify(x[2], False, op=WordModifier.search_token)
+                    if w in self._subs:
+                        w = self._subs[w]
+                    tokens.append({"t": w, "data": x})
+
+            c.add_witness({"id": str(idx), "tokens": tokens})
         table = collate(c, segmentation=False, properties_filter=lambda t1, t2: self._cmp(t1['t'], t2['t']))
         self._tail = dict()
 
@@ -114,28 +135,111 @@ class Recorder:
         new_file = not self._file.exists()
 
         with self._file.open('a') as out:
+            last_bref = None
+            tkn_cnt = 0
             for col_idx, column in enumerate(table.columns[:tail_idx]):
                 grouping = dict(column.tokens_per_witness.items())
                 fcol = self._flat_col(table.columns, col_idx)
 
-                token = grouping['0'][0].token_data['data'] if '0' in grouping.keys() else grouping[list(grouping.keys())[0]][0].token_data['data']
-                if '_' in fcol[0] and len(fcol) == 1 and '0' in grouping:
+                if '_' in fcol[0] and '0' in grouping:  # If the first token is a bible reference
+                    last_bref = fcol[0]
+                    tkn_cnt = 0
+                    token = grouping['0'][0].token_data['data']
+
                     if new_file:
                         new_file = False
                         out.write(Recorder._bref_str(token))
                     else:
                         out.write("\n{}".format(Recorder._bref_str(token)))
-                elif len(grouping) >= threshold and all('_' not in f for f in fcol):
-                    if all(x for x in fcol):
-                        test = WordModifier.stringify(token[2], op=WordModifier.deaccent)
-                        if test in self._nouns:
-                            out.write(" {}".format(WordModifier.stringify(token[2], op=WordModifier.capitalize).translate(self.MAP)))
+
+                    if len(fcol) > 1:  # If the grouping contains both reference and a word, then remove reference
+                        del grouping['0']
+                        fcol.pop(0)
+                    else:  # No reason to continue if only a single reference
+                        continue
+
+                tkn_cnt += 1
+                if len(grouping) >= threshold and all('_' not in f for f in fcol):  # That is not a bible reference
+                    selected = self._flat_maj(fcol)
+
+                    token = None
+                    if selected == 'n/a':  # If there is no clear majority
+                        m = (last_bref, tkn_cnt)
+                        if m in self.MINORITY:
+                            ct = self.MINORITY[m]
+                            token = grouping[ct][0].token_data['data'] if ct in grouping.keys() else None
+                            self._log.info("Minority (e): {}".format(str(grouping[ct])))
+                            del grouping[ct]
                         else:
-                            out.write(" {}".format(WordModifier.stringify(token[2], op=WordModifier.lower).translate(self.MAP)))
+                            self._log.info("Unhandled (c): {} in {}-{}".format(str(grouping), last_bref, str(tkn_cnt)))
+                            continue
+
+                    if self._flat_cmp(fcol):  # If 100% majority
+                        token = grouping['0'][0].token_data['data'] if '0' in grouping.keys() else grouping[list(grouping.keys())[0]][0].token_data['data']
                     else:
-                        self._log.info("Skipping (b): {}".format(str(grouping)))
+                        for gk in grouping.keys():  # Finding and extracting majority token
+                            if selected == grouping[gk][0].token_data['t']:
+                                token = grouping[gk][0].token_data['data']
+                                break
+
+                        g2 = {k: grouping[k] for k in grouping.keys() if grouping[k][0].token_data['t'] != selected}
+                        if len(g2) >= 1:  # Whatever being omitted
+                            self._log.info("Skipped (d): {}".format(str(g2)))
+                            if token is None:  # If token failed, then continue
+                                continue
+
+                    noun = WordModifier.stringify(token[2], op=WordModifier.deaccent)
+                    if noun in self._nouns:
+                        out.write(" {}".format(WordModifier.stringify(token[2], op=WordModifier.capitalize).translate(self.MAP)))
+                    else:
+                        out.write(" {}".format(WordModifier.stringify(token[2], op=WordModifier.lower).translate(self.MAP)))
                 else:
-                    self._log.info("Skipping (a): {}".format(str(grouping)))
+                    self._log.info("Unhandled (a): {}".format(str(grouping)))
+
+    MINORITY = {
+        ('Luk_10:20', 17): '0',
+        ('Luk_15:9', 3): '0',
+        ('Luk_18:1', 14): '0',
+        ('Joh_8:7', 15): '0',
+        ('Joh_10:14', 12): '0',
+        ('Act_1:10', 17): '0',
+        ('Act_2:31', 10): '0',
+        ('Act_5:19', 7): '2', # OpenGNT and RSGNT in agreement
+        # INFO koine: Skipping (c): {'1': [ο], '2': [φωνη]} in Act_16:28-3 // Unsure what to do
+        ('Act_21:31', 13): '0',
+        ('Act_23:7', 4): '2', # OpenGNT and RSGNT in agreement
+        ('1Co_9:12', 24): '0',
+        ('Gal_3:23', 10): '0',
+        ('Gal_6:9', 6): '0',
+        ('Eph_3:13', 4): '0',
+        ('2Th_1:4', 7): '0',
+        ('2Ti_2:3', 2): '0',
+        ('1Pe_3:7', 16): '0',
+        ('Rev_1:9', 7): '0',
+        ('Rev_19:7', 5): '0',
+    }
+
+    def _flat_cnt(self, q) -> str:
+        for p in q:
+            if p[-1] == chr(GreekMidway.MODIFIER_PRIME):
+                return p
+        return 'n/a'
+
+    def _flat_cmp(self, q) -> bool:
+        return all(p == q[-1] and p != '' for p in q)
+
+    def _flat_maj(self, q) -> str:
+        maj = dict()
+
+        for p in q:
+            if p not in maj.keys():
+                maj[p] = 0
+            maj[p] += 1
+
+        if len(list(maj.values())) > len(set(maj.values())):
+            return 'n/a'
+
+        return max(maj, key=maj.get)
 
     def _flat_col(self, columns, col_idx) -> List[str]:
         col = columns[col_idx]
@@ -221,7 +325,6 @@ class Player:
 
     def nouns_proper(self):
         x = set()
-        e = dict()
         with self._bgmorph_filename.open('r') as morph, self._bgtext_filename.open('r') as bgt:
             token_filter = lambda x: x == 0
             m = self._bgmorph(morph, BOOK_ABBR, token_filter)
@@ -259,7 +362,7 @@ class Player:
         for q in sorted(x):
             print(q, end=' ')
 
-        return frozenset(x), e
+        return frozenset(x)
 
     def elision(self):
         e = dict()
@@ -279,16 +382,40 @@ class Player:
                         #raise ValueError("Morph and text not in order")
                         continue
                     if r[1][2][-1] == "'" and '---' not in r[0][2]:
-                        k = WordModifier.stringify(r[1][2], False, op=lambda x: WordModifier.deaccent(WordModifier.lower(x)))
+                        k = WordModifier.stringify(r[1][2], False, op=WordModifier.search_token)
                         if k not in e:
                             e[k] = set()
-                        v = WordModifier.stringify(r[0][2], False, op=lambda x: WordModifier.deaccent(WordModifier.lower(x)))
+                        v = WordModifier.stringify(r[0][2], False, op=WordModifier.search_token)
 
                         e[k].add(v)
 
         for k, v in e.items():
-            print(k, ':', v)
             e[k] = v.pop()
+        print(e.items())
+        return e
+
+    def numerals(self):
+        e = dict()
+        with self._bgmorph_filename.open('r') as morph, self._bgtext_filename.open('r') as bgt:
+            token_filter = lambda x: x == 0
+            m = self._bgmorph(morph, BOOK_ABBR, token_filter)
+            t = self._bgtext(bgt, BOOK_ABBR, token_filter)
+
+            while m.valid and t.valid:
+                for r in zip(m.get_chapter(), t.get_chapter()):
+                    if isinstance(r[0], BRef) or isinstance(r[1], BRef):
+                        if str(r[0]) != str(r[1]):
+                            # print(r)
+                            pass
+                        continue
+                    if r[0][1] != r[1][1]:
+                        #raise ValueError("Morph and text not in order")
+                        continue
+                    if r[1][2][-1] == "'" and '---' in r[0][2]:
+                        k = WordModifier.stringify(r[1][2], False, op=WordModifier.search_token)
+                        e[(m.book, r[1][1])] = k
+
+        print(e.items())
         return e
 
     def one_chapter(self, bref: BRef, e: Tuple[List[BRef | Tuple[int, int, str]], ...]):
@@ -416,7 +543,7 @@ class Player:
     def sample_psamls(self, rec: Recorder):
         with self._bgtext_filename.open('r') as bgt:
             token_filter = lambda x: x == 0
-            e = self.normal(bgt, BOOK_ABBR[BOOK_ABBR.index('Pss'):], token_filter)
+            e = self.normal(bgt, BOOK_ABBR[BOOK_ABBR.index('Psa'):], token_filter)
 
             self.book_loop(e, rec,None)
 
@@ -430,7 +557,8 @@ class Player:
     def sample_mark(self, rec: Recorder):
         with self._bgtext_filename.open('r') as bgt:
             token_filter = lambda x: x == 0
-            refs = NEW_ABBR[NEW_ABBR.index('Luk'):]
+            idx = NEW_ABBR.index('Jos')
+            refs = NEW_ABBR[idx:idx+1]
             bgt_e = self._bgtext(bgt, refs, token_filter)
 
             filename = self.target.joinpath("bible-analyzer-corpora/corpora/OpenGNT_version3_3.csv")
