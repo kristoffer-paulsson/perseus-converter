@@ -46,9 +46,10 @@ class WordModifier:
     @staticmethod
     def _fix_final(token: List[GreekGlyph]) -> List[GreekGlyph]:
         """In place modification, fixes final sigma, including if hyphened multiword"""
-        for i in range(1, len(token)):
-            if token[i].ch == GreekAlphabet.HYPHEN_MINUS and token[i-1].ch == GreekAlphabet.LOWER_SIGMA:
-                token[i-1] = GreekDatabase.LOWER_FINAL_SIGMA[1]
+        if any(g.ch == GreekAlphabet.HYPHEN_MINUS for g in token):
+            for i in range(1, len(token)):
+                if token[i].ch == GreekAlphabet.HYPHEN_MINUS and token[i-1].ch == GreekAlphabet.LOWER_SIGMA:
+                    token[i-1] = GreekDatabase.LOWER_FINAL_SIGMA[1]
 
         if token[-1].ch == GreekAlphabet.LOWER_SIGMA:
             token[-1] = GreekDatabase.LOWER_FINAL_SIGMA[1]
@@ -100,6 +101,9 @@ class WordModifier:
 
         for glyph in token.__iter__():
             out.append(GreekGlyph(WordModifier._to_lower(glyph.ch)))
+
+        if out[-1].ch == GreekMidway.MODIFIER_PRIME:
+            out[-1] = GreekDatabase.APOSTROPHE[1]
 
         return tuple(WordModifier._fix_final(out))
 
