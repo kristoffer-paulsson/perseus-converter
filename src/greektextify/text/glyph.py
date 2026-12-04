@@ -108,7 +108,7 @@ class GreekGlyph(NamedTuple):
 
     @property
     def lower(self) -> str:
-        return chr(self.ch).lower()
+        return chr(self.ch) if self.ch not in GreekAlphabet.CASE_LOWER else chr(GreekAlphabet.to_lower(self.ch))
 
     def same(self, other: 'GreekGlyph') -> bool:
         return self.lower == other.lower
